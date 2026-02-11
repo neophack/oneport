@@ -168,6 +168,46 @@ func createDefaultConfig(filename string) error {
 				Pattern:     "SSH-",
 				Description: "SSH协议转发到22端口",
 			},
+			{
+				Name:        "RDP服务",
+				Protocol:    "rdp",
+				TargetHost:  "127.0.0.1",
+				TargetPort:  3389,
+				Pattern:     "RDP",
+				Description: "远程桌面协议转发到3389端口",
+			},
+			{
+				Name:        "VNC服务",
+				Protocol:    "vnc",
+				TargetHost:  "127.0.0.1",
+				TargetPort:  5900,
+				Pattern:     "RFB",
+				Description: "VNC协议转发到5900端口",
+			},
+			{
+				Name:        "MySQL服务",
+				Protocol:    "mysql",
+				TargetHost:  "127.0.0.1",
+				TargetPort:  3306,
+				Pattern:     "MySQL",
+				Description: "MySQL数据库转发到3306端口",
+			},
+			{
+				Name:        "PostgreSQL服务",
+				Protocol:    "postgresql",
+				TargetHost:  "127.0.0.1",
+				TargetPort:  5432,
+				Pattern:     "PostgreSQL",
+				Description: "PostgreSQL数据库转发到5432端口",
+			},
+			{
+				Name:        "Redis服务",
+				Protocol:    "redis",
+				TargetHost:  "127.0.0.1",
+				TargetPort:  6379,
+				Pattern:     "Redis",
+				Description: "Redis缓存服务转发到6379端口",
+			},
 		},
 	}
 
@@ -301,8 +341,57 @@ func (pm *PortMultiplexer) detectProtocol(data []byte) string {
 		return "ssh"
 	}
 
-	// FTP 协议检测
+	// RDP 协议检测 (Remote Desktop Protocol)
+	// RDP连接请求通常以 0x03 开始
+	if len(data) >= 11 && data[0] == 0x03 && data[1] == 0x00 {
+		// 检查是否包含 Cookie: mstshash=
+		if strings.Contains(dataStr, "Cookie: mstshash=") {
+			return "rdp"
+		}
+		// 或者检查TPKT header
+		if data[4] == 0xe0 { // X.224 Connection Request
+			return "rdp"
+		}
+	}
+
+	// VNC 协议检测 (Remote Frame Buffer)
+	// VNC服务器首先发送 "RFB xxx.xxx\n"
+	// 但客户端连接时，服务器会先发送版本，所以我们检测RFB字符串
+	if strings.HasPrefix(dataStr, "RFB ") {
+		return "vnc"
+	}
+
+	// MySQL 协议检测
+	// MySQL握手包的特征：第4字节通常是协议版本(10)
+	if len(data) >= 5 && data[4] == 0x0a {
+		// 进一步检查是否包含mysql字符串
+		if strings.Contains(strings.ToLower(dataStr[5:]), "mysql") {
+			return "mysql"
+		}
+	}
+
+	// PostgreSQL 协议检测
+	// PostgreSQL启动消息格式：长度(4字节) + 协议版本号(4字节)
+	if len(data) >= 8 {
+		// 协议版本 3.0 的标识: 0x00030000
+		if data[4] == 0x00 && data[5] == 0x03 && data[6] == 0x00 && data[7] == 0x00 {
+			return "postgresql"
+		}
+	}
+
+	// Redis 协议检测
+	// Redis使用RESP协议，命令以*开头或直接是命令字符串
 	upperData := strings.ToUpper(dataStr)
+	if strings.HasPrefix(dataStr, "*") || // RESP array
+		strings.HasPrefix(upperData, "PING") ||
+		strings.HasPrefix(upperData, "AUTH ") ||
+		strings.HasPrefix(upperData, "SELECT ") ||
+		strings.HasPrefix(upperData, "GET ") ||
+		strings.HasPrefix(upperData, "SET ") {
+		return "redis"
+	}
+
+	// FTP 协议检测
 	if strings.HasPrefix(upperData, "USER ") ||
 		strings.HasPrefix(upperData, "PASS ") ||
 		strings.HasPrefix(upperData, "QUIT") {
@@ -314,6 +403,55 @@ func (pm *PortMultiplexer) detectProtocol(data []byte) string {
 		strings.HasPrefix(upperData, "EHLO ") ||
 		strings.HasPrefix(upperData, "MAIL FROM:") {
 		return "smtp"
+	}
+
+	// POP3 协议检测
+	if strings.HasPrefix(upperData, "USER ") ||
+		strings.HasPrefix(upperData, "PASS ") ||
+		strings.HasPrefix(upperData, "APOP ") {
+		// 需要更精确的检测以区分FTP
+		if strings.Contains(upperData, "POP") {
+			return "pop3"
+		}
+	}
+
+	// IMAP 协议检测
+	if strings.Contains(upperData, "LOGIN") ||
+		strings.Contains(upperData, "CAPABILITY") ||
+		strings.Contains(upperData, "AUTHENTICATE") {
+		return "imap"
+	}
+
+	// SOCKS5 代理协议检测
+	// SOCKS5握手：0x05 (版本) + 方法数量 + 方法列表
+	if len(data) >= 3 && data[0] == 0x05 {
+		return "socks5"
+	}
+
+	// SOCKS4 代理协议检测
+	if len(data) >= 8 && data[0] == 0x04 {
+		return "socks4"
+	}
+
+	// MongoDB 协议检测
+	// MongoDB Wire Protocol消息结构
+	if len(data) >= 16 {
+		// 检查消息长度和请求ID的合理性
+		msgLen := int(data[0]) | int(data[1])<<8 | int(data[2])<<16 | int(data[3])<<24
+		if msgLen > 0 && msgLen <= 48000000 { // MongoDB最大消息大小
+			// OpCode位置在字节12-15
+			opCode := int(data[12]) | int(data[13])<<8 | int(data[14])<<16 | int(data[15])<<24
+			// 常见的MongoDB OpCodes
+			if opCode == 2004 || opCode == 2013 || opCode == 1 || opCode == 2001 {
+				return "mongodb"
+			}
+		}
+	}
+
+	// Telnet 协议检测
+	// Telnet命令以IAC (0xFF) 开始
+	if len(data) >= 3 && data[0] == 0xFF {
+		return "telnet"
 	}
 
 	// 默认返回unknown
