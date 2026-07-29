@@ -32,8 +32,7 @@
       "target_port": 21,
       "pattern": "USER|PASS|QUIT",
       "description": "FTP协议转发到21端口"
-    }
-    ,
+    },
     {
       "name": "VNC服务",
       "protocol": "vnc",
@@ -44,5 +43,7 @@
     }
   ],
   "timeout": 30,
+  "idle_timeout": 300,
+  "max_connections": 1000,
   "log_level": "INFO"
 }

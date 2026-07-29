@@ -298,6 +298,13 @@ func (pm *PortMultiplexer) Stop() {
 
 // handleConnection 处理连接
 func (pm *PortMultiplexer) handleConnection(clientConn net.Conn) {
+	// 单连接 panic 防护：任何一个连接处理过程中的 panic 都不应拖垮整个进程。
+	// recover 必须在第一个 defer 中注册，确保 panic 时仍能执行令牌释放与连接关闭。
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("处理连接发生 panic [%s]: %v", clientConn.RemoteAddr(), r)
+		}
+	}()
 	// 注意 defer 顺序：释放令牌必须最先注册（最后执行），确保连接关闭后再让出令牌
 	defer func() {
 		clientConn.Close()
@@ -313,6 +320,11 @@ func (pm *PortMultiplexer) handleConnection(clientConn net.Conn) {
 	n, err := clientConn.Read(buffer)
 	if err != nil {
 		log.Printf("读取客户端数据失败 [%s]: %v", clientConn.RemoteAddr(), err)
+		return
+	}
+	// 防御性：理论上 net.Conn.Read 在有 err 时 n 可能为 0，此处补一道空读保护，
+	// 避免空数据进入协议检测产生无意义的 unknown 日志。
+	if n == 0 {
 		return
 	}
 
@@ -422,21 +434,43 @@ func (pm *PortMultiplexer) detectProtocol(data []byte) string {
 	}
 
 	// Redis 协议检测
-	// Redis使用RESP协议，命令以*开头或直接是命令字符串
+	// Redis 使用 RESP 协议。RESP array 以 "*<数字>" 开头（如 "*3\r\n$3\r\nSET\r\n"）。
+	// 旧实现仅判断 HasPrefix("*")，会与 IMAP 的未带标签响应 "* OK"/"* CAPABILITY" 冲突。
+	// 收紧："*" 后必须紧跟数字才算 RESP array。
+	// 注意：Redis inline 命令（GET/SET/SELECT/PING/AUTH）在首包形态上与 HTTP 方法（GET）
+	// 无法可靠区分，故此处不再用 "GET " 前缀判定 Redis，避免 HTTP 请求被误判为 Redis。
 	upperData := strings.ToUpper(dataStr)
-	if strings.HasPrefix(dataStr, "*") || // RESP array
-		strings.HasPrefix(upperData, "PING") ||
+	if len(dataStr) >= 2 && dataStr[0] == '*' && dataStr[1] >= '0' && dataStr[1] <= '9' {
+		return "redis"
+	}
+	if strings.HasPrefix(upperData, "PING") ||
 		strings.HasPrefix(upperData, "AUTH ") ||
 		strings.HasPrefix(upperData, "SELECT ") ||
-		strings.HasPrefix(upperData, "GET ") ||
 		strings.HasPrefix(upperData, "SET ") {
 		return "redis"
 	}
 
-	// FTP 协议检测
+	// POP3 协议检测
+	// 注意：POP3 与 FTP 的客户端命令都以 "USER "/"PASS " 开头，首包无法可靠区分。
+	// POP3 服务器会先发送 "+OK" 欢迎语，随后客户端才发送 USER/PASS；FTP 流程类似。
+	// 此处采用 "POP3 优先" 策略：首包以 USER/PASS/APOP 开头即判为 POP3。
+	// 历史实现曾要求 Contains("POP")，但 POP3 客户端并不发送 "POP" 字样，该约束导致 POP3 永远无法命中，故移除。
 	if strings.HasPrefix(upperData, "USER ") ||
 		strings.HasPrefix(upperData, "PASS ") ||
-		strings.HasPrefix(upperData, "QUIT") {
+		strings.HasPrefix(upperData, "APOP ") ||
+		strings.HasPrefix(upperData, "STAT") ||
+		strings.HasPrefix(upperData, "LIST") ||
+		strings.HasPrefix(upperData, "RETR ") {
+		return "pop3"
+	}
+
+	// FTP 协议检测
+	// FTP 与 POP3 首包冲突时 POP3 优先；FTP 单独特征（QUIT/PASV 等）在此兜底。
+	if strings.HasPrefix(upperData, "QUIT") ||
+		strings.HasPrefix(upperData, "PASV") ||
+		strings.HasPrefix(upperData, "PWD") ||
+		strings.HasPrefix(upperData, "SYST") ||
+		strings.HasPrefix(upperData, "TYPE ") {
 		return "ftp"
 	}
 
@@ -447,32 +481,38 @@ func (pm *PortMultiplexer) detectProtocol(data []byte) string {
 		return "smtp"
 	}
 
-	// POP3 协议检测
-	if strings.HasPrefix(upperData, "USER ") ||
-		strings.HasPrefix(upperData, "PASS ") ||
-		strings.HasPrefix(upperData, "APOP ") {
-		// 需要更精确的检测以区分FTP
-		if strings.Contains(upperData, "POP") {
-			return "pop3"
-		}
-	}
-
 	// IMAP 协议检测
-	if strings.Contains(upperData, "LOGIN") ||
-		strings.Contains(upperData, "CAPABILITY") ||
-		strings.Contains(upperData, "AUTHENTICATE") {
+	// 旧实现使用 Contains("LOGIN"/"CAPABILITY"/"AUTHENTICATE")，过于宽泛，
+	// 任何含这些词的数据（如 HTTP body）都会被误判为 IMAP。
+	// 改为精确匹配：
+	//   1) 服务器侧未带标签的响应：以 "* " 开头（如 "* OK"、"* CAPABILITY"、"* SEARCH"）
+	//   2) 客户端侧命令：标签 + 空格 + 命令（如 "a1 LOGIN ..."、"A0001 CAPABILITY"）
+	//      IMAP 标签为不含空白/CR 的 token，紧跟命令关键字。
+	if strings.HasPrefix(dataStr, "* ") {
+		return "imap"
+	}
+	if _, ok := imapClientCommand(dataStr); ok {
 		return "imap"
 	}
 
 	// SOCKS5 代理协议检测
-	// SOCKS5握手：0x05 (版本) + 方法数量 + 方法列表
-	if len(data) >= 3 && data[0] == 0x05 {
-		return "socks5"
+	// SOCKS5 握手：0x05(版本) + nMethods(方法数量) + 方法列表(nMethods 字节)
+	// 旧实现仅校验 data[0]==0x05，任何以 0x05 开头的数据都会误判。
+	// 收紧：nMethods ∈ [1,255]，且报文长度 >= 2+nMethods。
+	if len(data) >= 2 && data[0] == 0x05 {
+		nMethods := int(data[1])
+		if nMethods >= 1 && nMethods <= 255 && len(data) >= 2+nMethods {
+			return "socks5"
+		}
 	}
 
 	// SOCKS4 代理协议检测
+	// SOCKS4 请求：0x04(版本) + command(1=connect,2=bind) + port(2) + ip(4) + userid + null
+	// 收紧：command ∈ {1,2}，且长度 >= 8（最小固定头）。
 	if len(data) >= 8 && data[0] == 0x04 {
-		return "socks4"
+		if data[1] == 0x01 || data[1] == 0x02 {
+			return "socks4"
+		}
 	}
 
 	// MongoDB 协议检测
@@ -498,6 +538,43 @@ func (pm *PortMultiplexer) detectProtocol(data []byte) string {
 
 	// 默认返回unknown
 	return "unknown"
+}
+
+// imapClientCommand 检测 IMAP 客户端命令形态：标签 + 空格 + 命令关键字。
+// 标签是不含空白/CR 的 token（如 "a1"、"A0001"），命令为已知 IMAP 关键字。
+// 匹配成功时返回命令关键字，否则 ok=false。
+func imapClientCommand(dataStr string) (string, bool) {
+	spaceIdx := strings.IndexByte(dataStr, ' ')
+	if spaceIdx <= 0 {
+		return "", false
+	}
+	tag := dataStr[:spaceIdx]
+	// 标签不得包含 CR/LF/null
+	if strings.ContainsAny(tag, "\r\n\x00") {
+		return "", false
+	}
+	// rest 取标签后的内容，命令关键字为 rest 中第一个空白/CRLF 之前的 token。
+	rest := dataStr[spaceIdx+1:]
+	end := len(rest)
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == ' ' || rest[i] == '\r' || rest[i] == '\n' {
+			end = i
+			break
+		}
+	}
+	cmdToken := strings.ToUpper(rest[:end])
+	// 常见 IMAP 客户端命令关键字
+	commands := []string{
+		"CAPABILITY", "LOGIN", "AUTHENTICATE", "SELECT", "LIST", "FETCH",
+		"STORE", "SEARCH", "LOGOUT", "STARTTLS", "EXAMINE", "CREATE", "DELETE",
+		"SUBSCRIBE", "UNSUBSCRIBE", "APPEND", "RENAME", "STATUS", "IDLE", "NOOP",
+	}
+	for _, cmd := range commands {
+		if cmdToken == cmd {
+			return cmd, true
+		}
+	}
+	return "", false
 }
 
 // findRule 查找匹配的转发规则
