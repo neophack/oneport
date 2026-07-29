@@ -15,10 +15,12 @@ import (
 
 // Config 配置结构
 type Config struct {
-	ListenPort int    `json:"listen_port"`
-	Rules      []Rule `json:"rules"`
-	Timeout    int    `json:"timeout"` // 秒
-	LogLevel   string `json:"log_level"`
+	ListenPort     int    `json:"listen_port"`
+	Rules          []Rule `json:"rules"`
+	Timeout        int    `json:"timeout"`         // 拨号超时（秒）
+	IdleTimeout    int    `json:"idle_timeout"`    // 转发空闲超时（秒），0=默认300，<0=禁用
+	MaxConnections int    `json:"max_connections"` // 最大并发连接数，0=默认1000
+	LogLevel       string `json:"log_level"`
 }
 
 // Rule 转发规则
@@ -36,6 +38,7 @@ type PortMultiplexer struct {
 	config   *Config
 	listener net.Listener
 	wg       sync.WaitGroup
+	sem      chan struct{} // 并发连接上限信号量
 }
 
 // NewPortMultiplexer 创建新的端口复用器
@@ -99,6 +102,12 @@ func loadConfig(filename string) (*Config, error) {
 	// 设置默认值
 	if config.Timeout == 0 {
 		config.Timeout = 30
+	}
+	if config.IdleTimeout == 0 {
+		config.IdleTimeout = 300
+	}
+	if config.MaxConnections == 0 {
+		config.MaxConnections = 1000
 	}
 	if config.LogLevel == "" {
 		config.LogLevel = "INFO"
@@ -231,8 +240,17 @@ func (pm *PortMultiplexer) Start() error {
 	}
 
 	pm.listener = listener
+
+	// 初始化并发连接上限信号量
+	maxConns := pm.config.MaxConnections
+	if maxConns <= 0 {
+		maxConns = 1000
+	}
+	pm.sem = make(chan struct{}, maxConns)
+
 	log.Printf("端口复用服务启动成功")
 	log.Printf("监听端口: %d", pm.config.ListenPort)
+	log.Printf("最大并发连接: %d, 转发空闲超时: %ds", maxConns, pm.config.IdleTimeout)
 	log.Printf("配置的转发规则:")
 	for _, rule := range pm.config.Rules {
 		log.Printf("  - %s (%s) -> %s:%d", rule.Name, rule.Protocol, rule.TargetHost, rule.TargetPort)
@@ -246,6 +264,21 @@ func (pm *PortMultiplexer) Start() error {
 			}
 			log.Printf("接受连接失败: %v", err)
 			continue
+		}
+
+		// 并发上限：令牌获取失败则直接拒绝，防止 goroutine 无限膨胀
+		select {
+		case pm.sem <- struct{}{}:
+		default:
+			log.Printf("并发连接已达上限(%d)，拒绝连接: %s", maxConns, conn.RemoteAddr())
+			conn.Close()
+			continue
+		}
+
+		// 对客户端连接启用 TCP keepalive，及时回收半死连接
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(60 * time.Second)
 		}
 
 		pm.wg.Add(1)
@@ -265,10 +298,14 @@ func (pm *PortMultiplexer) Stop() {
 
 // handleConnection 处理连接
 func (pm *PortMultiplexer) handleConnection(clientConn net.Conn) {
+	// 注意 defer 顺序：释放令牌必须最先注册（最后执行），确保连接关闭后再让出令牌
+	defer func() {
+		clientConn.Close()
+		<-pm.sem
+	}()
 	defer pm.wg.Done()
-	defer clientConn.Close()
 
-	// 设置读取超时
+	// 设置读取超时（仅用于协议识别阶段）
 	clientConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 
 	// 读取初始数据以识别协议
@@ -291,9 +328,13 @@ func (pm *PortMultiplexer) handleConnection(clientConn net.Conn) {
 		return
 	}
 
-	// 连接到目标服务器
-	targetAddr := fmt.Sprintf("%s:%d", rule.TargetHost, rule.TargetPort)
-	targetConn, err := net.DialTimeout("tcp", targetAddr, time.Duration(pm.config.Timeout)*time.Second)
+	// 连接到目标服务器（使用 Dialer 以启用 keepalive）
+	targetAddr := net.JoinHostPort(rule.TargetHost, fmt.Sprintf("%d", rule.TargetPort))
+	dialer := net.Dialer{
+		Timeout:   time.Duration(pm.config.Timeout) * time.Second,
+		KeepAlive: 60 * time.Second,
+	}
+	targetConn, err := dialer.Dial("tcp", targetAddr)
 	if err != nil {
 		log.Printf("连接目标服务器失败 [%s]: %v", targetAddr, err)
 		return
@@ -302,7 +343,7 @@ func (pm *PortMultiplexer) handleConnection(clientConn net.Conn) {
 
 	log.Printf("建立转发通道: %s -> %s (%s)", clientConn.RemoteAddr(), targetAddr, rule.Name)
 
-	// 重置读取超时
+	// 重置协议识别阶段的读超时（转发阶段改用空闲超时控制）
 	clientConn.SetReadDeadline(time.Time{})
 
 	// 先发送已读取的数据到目标服务器
@@ -311,8 +352,9 @@ func (pm *PortMultiplexer) handleConnection(clientConn net.Conn) {
 		return
 	}
 
-	// 双向转发数据
-	pm.forwardData(clientConn, targetConn)
+	// 双向转发数据（带空闲超时，空闲超过阈值即回收连接）
+	idle := time.Duration(pm.config.IdleTimeout) * time.Second
+	pm.forwardData(clientConn, targetConn, idle)
 }
 
 // detectProtocol 检测协议类型
@@ -468,38 +510,82 @@ func (pm *PortMultiplexer) findRule(protocol string) *Rule {
 	return nil
 }
 
-// forwardData 双向转发数据
-func (pm *PortMultiplexer) forwardData(client, target net.Conn) {
+// forwardData 双向转发数据，idle 为空闲超时（<=0 表示禁用）。
+// 任一方向读结束/出错/空闲超时，都会半关闭对端，最终两端关闭，避免 goroutine 与连接挂起。
+func (pm *PortMultiplexer) forwardData(client, target net.Conn, idle time.Duration) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// 客户端到目标服务器
+	// 客户端 -> 目标服务器
 	go func() {
 		defer wg.Done()
-		written, err := io.Copy(target, client)
+		written, err := relay(target, client, idle)
 		if err != nil && !isConnectionClosed(err) {
 			log.Printf("客户端->目标服务器转发错误: %v", err)
 		}
 		if written > 0 {
 			log.Printf("客户端->目标服务器: %d 字节", written)
 		}
-		target.Close()
+		// 半关闭目标端的写方向，通知对端我们已发完
+		closeWrite(target)
 	}()
 
-	// 目标服务器到客户端
+	// 目标服务器 -> 客户端
 	go func() {
 		defer wg.Done()
-		written, err := io.Copy(client, target)
+		written, err := relay(client, target, idle)
 		if err != nil && !isConnectionClosed(err) {
 			log.Printf("目标服务器->客户端转发错误: %v", err)
 		}
 		if written > 0 {
 			log.Printf("目标服务器->客户端: %d 字节", written)
 		}
-		client.Close()
+		closeWrite(client)
 	}()
 
 	wg.Wait()
+	// 确保两端最终被关闭，释放 FD
+	client.Close()
+	target.Close()
+}
+
+// relay 从 src 读取并写入 dst，每次读取前刷新空闲读超时。
+// 若 idle <= 0，则不做超时控制（兼容禁用场景）。
+func relay(dst, src net.Conn, idle time.Duration) (int64, error) {
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		if idle > 0 {
+			if err := src.SetReadDeadline(time.Now().Add(idle)); err != nil {
+				return written, err
+			}
+		}
+		nr, err := src.Read(buf)
+		if nr > 0 {
+			nw, werr := dst.Write(buf[:nr])
+			written += int64(nw)
+			if werr != nil {
+				return written, werr
+			}
+			if nw != nr {
+				return written, io.ErrShortWrite
+			}
+		}
+		if err != nil {
+			// 读到 EOF 或空闲超时都视为本方向正常结束
+			return written, err
+		}
+	}
+}
+
+// closeWrite 尽力做半关闭；非支持类型则忽略
+func closeWrite(c net.Conn) {
+	type closeWriter interface {
+		CloseWrite() error
+	}
+	if cw, ok := c.(closeWriter); ok {
+		_ = cw.CloseWrite()
+	}
 }
 
 // isConnectionClosed 检查是否是连接关闭错误
