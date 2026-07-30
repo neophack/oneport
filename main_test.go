@@ -195,6 +195,31 @@ func TestDetectProtocol_NoFalsePositives(t *testing.T) {
 	}
 }
 
+// TestDetectProtocol_KnownLimitations 记录协议识别的固有歧义（非 bug）：
+// Redis inline 命令 "GET key" 与 HTTP "GET /path" 首包完全同形，无法在首包区分。
+// 当前实现优先判为 http（HTTP 分支在前）。本测试锁定该已知行为。
+func TestDetectProtocol_KnownLimitations(t *testing.T) {
+	pm := &PortMultiplexer{}
+	cases := []struct {
+		name     string
+		data     []byte
+		expected string // 锁定当前行为
+		reason   string
+	}{
+		{"redis_inline_GET_collides_http", []byte("GET key\r\n"), "http",
+			"Redis inline GET 与 HTTP GET 首包同形，优先判 http"},
+	}
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			got := pm.detectProtocol(c.data)
+			if got != c.expected {
+				t.Errorf("detectProtocol(%q) = %q, 锁定行为期望 %q（%s）", trunc(c.data), got, c.expected, c.reason)
+			}
+		})
+	}
+}
+
 // makeMySQLHandshake 构造一个 MySQL 服务端握手包：
 // 前3字节为 payload 长度，第4字节为序号0，第5字节为协议版本0x0a，后续含 "mysql"。
 func makeMySQLHandshake() []byte {
@@ -787,6 +812,159 @@ func TestIsConnectionClosed(t *testing.T) {
 		})
 	}
 }
+
+// =============================================================================
+// findRule / NewPortMultiplexer / Start / Stop / handleConnection 边界
+// =============================================================================
+
+func TestFindRule(t *testing.T) {
+	pm := &PortMultiplexer{config: &Config{Rules: []Rule{
+		{Protocol: "http", TargetHost: "127.0.0.1", TargetPort: 80},
+		{Protocol: "ssh", TargetHost: "127.0.0.1", TargetPort: 22},
+	}}}
+	if r := pm.findRule("ssh"); r == nil || r.TargetPort != 22 {
+		t.Errorf("findRule(ssh) = %+v, want port 22", r)
+	}
+	// 命中第一条
+	if r := pm.findRule("http"); r == nil || r.TargetPort != 80 {
+		t.Errorf("findRule(http) = %+v, want port 80", r)
+	}
+	// 未命中
+	if r := pm.findRule("nonexistent"); r != nil {
+		t.Errorf("findRule(nonexistent) = %+v, want nil", r)
+	}
+}
+
+func TestNewPortMultiplexer_FromFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `{"listen_port":8181,"rules":[{"name":"h","protocol":"http","target_host":"127.0.0.1","target_port":80}],"timeout":3,"idle_timeout":10,"max_connections":5}`
+	p := writeFile(t, dir, "c.json", []byte(cfg))
+
+	pm, err := NewPortMultiplexer(p)
+	if err != nil {
+		t.Fatalf("NewPortMultiplexer: %v", err)
+	}
+	if pm.config.ListenPort != 8181 {
+		t.Errorf("ListenPort=%d want 8181", pm.config.ListenPort)
+	}
+	if pm.config.Timeout != 3 || pm.config.IdleTimeout != 10 || pm.config.MaxConnections != 5 {
+		t.Errorf("config mismatch: %+v", pm.config)
+	}
+}
+
+func TestNewPortMultiplexer_InvalidConfig(t *testing.T) {
+	dir := t.TempDir()
+	// 缺少 rules -> 校验失败
+	p := writeFile(t, dir, "bad.json", []byte(`{"listen_port":8080,"rules":[]}`))
+	_, err := NewPortMultiplexer(p)
+	if err == nil {
+		t.Errorf("expected error for invalid config, got nil")
+	}
+}
+
+// TestStartStop 真实启动复用器并优雅停止，验证 Start/Stop 不阻塞、不泄漏。
+func TestStartStop(t *testing.T) {
+	dir := t.TempDir()
+	cfg := `{"listen_port":0,"rules":[{"name":"h","protocol":"http","target_host":"127.0.0.1","target_port":80}]}`
+	p := writeFile(t, dir, "c.json", []byte(cfg))
+
+	// listen_port=0 在校验时合法（>0），但实际监听 0 端口会由 OS 分配。为避免与 Start 内部
+	// 的 fmt.Sprintf(":%d") 冲突，改用一个空闲端口。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	cfg = fmt.Sprintf(`{"listen_port":%d,"rules":[{"name":"h","protocol":"http","target_host":"127.0.0.1","target_port":80}]}`, port)
+	p = writeFile(t, dir, "c.json", []byte(cfg))
+
+	pm, err := NewPortMultiplexer(p)
+	if err != nil {
+		t.Fatalf("NewPortMultiplexer: %v", err)
+	}
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- pm.Start() }()
+
+	// 给 Start 一点时间监听
+	time.Sleep(100 * time.Millisecond)
+
+	// 停止：Stop 关闭 listener，Accept 返回 "use of closed" 触发 break，Start 返回 nil。
+	pm.Stop()
+
+	select {
+	case err := <-startErr:
+		if err != nil {
+			t.Errorf("Start returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Errorf("Start did not return after Stop (possible hang)")
+	}
+}
+
+// TestHandleConnection_NoMatchingRule 验证未匹配规则的连接被安全关闭（走 unknown 路径）。
+func TestHandleConnection_NoMatchingRule(t *testing.T) {
+	pm := newTestMultiplexer(t, 5, 3)
+	// 配置中只有 http 规则；发送一个会识别为 ssh 的数据，应无匹配规则。
+	clientA, clientB := dialPair(t)
+	defer clientA.Close()
+	defer clientB.Close()
+
+	pm.wg.Add(1)
+	go pm.handleConnection(clientA) // handleConnection 阻塞，必须在 goroutine 中运行
+
+	// 发送 SSH 标识，无匹配规则 -> handleConnection 返回，连接关闭
+	if _, err := clientB.Write([]byte("SSH-2.0-test\r\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// 对端应被关闭（读返回 EOF/错误）
+	buf := make([]byte, 16)
+	_, err := clientB.Read(buf)
+	if err == nil {
+		t.Errorf("expected connection closed after no matching rule, but read succeeded")
+	}
+	// 等待 handleConnection 结束，验证 wg.Done 执行
+	done := make(chan struct{})
+	go func() { pm.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Errorf("handleConnection did not complete after no matching rule")
+	}
+}
+
+// TestHandleConnection_PanicRecovery 验证 handleConnection 完整流程不崩溃进程。
+// 发送 http 请求（命中规则），但目标端口不可达 -> dial 快速失败 -> handleConnection 返回。
+// 关键：进程不 panic、wg.Done 正常执行（recover 防护存在且不干扰正常流程）。
+func TestHandleConnection_PanicRecovery(t *testing.T) {
+	// TargetPort 指向一个几乎必定不可达的端口，使 dial 快速失败返回。
+	pm := &PortMultiplexer{
+		config: &Config{Timeout: 1, IdleTimeout: 3, MaxConnections: 5, LogLevel: "INFO",
+			Rules: []Rule{{Protocol: "http", TargetHost: "127.0.0.1", TargetPort: 1}}},
+		sem: make(chan struct{}, 5),
+	}
+	clientA, clientB := dialPair(t)
+	defer clientB.Close()
+
+	pm.wg.Add(1)
+	go pm.handleConnection(clientA)
+
+	// 发送 http 数据 -> 命中规则 -> dial 127.0.0.1:1 失败 -> 返回
+	if _, err := clientB.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() { pm.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Errorf("handleConnection did not return (possible panic/hang)")
+	}
+}
+
 
 func TestCloseWrite_TCP(t *testing.T) {
 	a, b := dialPair(t)
